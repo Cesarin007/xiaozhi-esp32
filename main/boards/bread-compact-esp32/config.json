@@ -5,8 +5,7 @@
         {
             "name": "bread-compact-esp32",
             "sdkconfig_append": [
-                "CONFIG_OLED_SH1106_128X64=y",
-                "CONFIG_LANGUAGE_ES_ES=y"
+                "CONFIG_OLED_SH1106_128X64=y"
             ]
         },
         {
