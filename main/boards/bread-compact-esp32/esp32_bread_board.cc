@@ -15,6 +15,18 @@
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_sh1106.h>
 
+// ===== Bocina inteligente: control desde el STM32 =====
+#include <driver/gpio.h>
+#include <esp_rom_gpio.h>
+#include <soc/gpio_sig_map.h>
+#include <esp_timer.h>
+#include <string>
+
+#define MODO_GPIO          GPIO_NUM_35  // Desde STM32 PA2: HIGH = bocina, LOW = asistente
+#define VOL_MAS_GPIO       GPIO_NUM_13  // Desde STM32 PA3: pulso LOW = volumen +
+#define VOL_MENOS_GPIO     GPIO_NUM_16  // Desde STM32 PA4: pulso LOW = volumen -
+#define ESCUCHAR_GPIO      GPIO_NUM_17  // Desde STM32 PA5: pulso LOW = empezar a escuchar
+
 #define TAG "ESP32-MarsbearSupport"
 
 class CompactWifiBoard : public WifiBoard {
@@ -27,6 +39,142 @@ private:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
     Display* display_ = nullptr;
+
+    // ===== Bocina inteligente: control desde el STM32 =====
+    Button vol_mas_button_;
+    Button vol_menos_button_;
+    Button escuchar_button_;
+    esp_timer_handle_t modo_timer_ = nullptr;
+    bool modo_bocina_ = false;       // true = la musica usa el amplificador
+    int tomar_en_ticks_ = 0;         // espera antes de volver a usar el amplificador
+    bool escuchar_pendiente_ = true; // escuchar solo al estar listo / al volver a asistente
+    int ticks_en_idle_ = 0;
+    int ticks_desde_cierre_ = 100;
+
+    // Suelta el amplificador: pines I2S en alta impedancia
+    void SoltarAmplificador() {
+        gpio_set_direction(AUDIO_I2S_SPK_GPIO_BCLK, GPIO_MODE_INPUT);
+        gpio_set_direction(AUDIO_I2S_SPK_GPIO_LRCK, GPIO_MODE_INPUT);
+        gpio_set_direction(AUDIO_I2S_SPK_GPIO_DOUT, GPIO_MODE_INPUT);
+    }
+
+    // Vuelve a conectar los pines al I2S0 (salida de la bocina de XiaoZhi)
+    void TomarAmplificador() {
+        gpio_set_direction(AUDIO_I2S_SPK_GPIO_BCLK, GPIO_MODE_OUTPUT);
+        gpio_set_direction(AUDIO_I2S_SPK_GPIO_LRCK, GPIO_MODE_OUTPUT);
+        gpio_set_direction(AUDIO_I2S_SPK_GPIO_DOUT, GPIO_MODE_OUTPUT);
+        esp_rom_gpio_connect_out_signal(AUDIO_I2S_SPK_GPIO_BCLK, I2S0O_BCK_OUT_IDX, false, false);
+        esp_rom_gpio_connect_out_signal(AUDIO_I2S_SPK_GPIO_LRCK, I2S0O_WS_OUT_IDX, false, false);
+        esp_rom_gpio_connect_out_signal(AUDIO_I2S_SPK_GPIO_DOUT, I2S0O_DATA_OUT23_IDX, false, false);
+    }
+
+    void CambiarVolumen(int cambio) {
+        Application::GetInstance().Schedule([this, cambio]() {
+            auto codec = GetAudioCodec();
+            int volumen = codec->output_volume() + cambio;
+            if (volumen > 100) volumen = 100;
+            if (volumen < 0) volumen = 0;
+            codec->SetOutputVolume(volumen);
+            GetDisplay()->ShowNotification("Volumen " + std::to_string(volumen));
+        });
+    }
+
+    // Se ejecuta cada 100 ms
+    void RevisarModo() {
+        auto& app = Application::GetInstance();
+        bool bocina = gpio_get_level(MODO_GPIO) == 1;
+
+        if (bocina != modo_bocina_) {
+            modo_bocina_ = bocina;
+            if (bocina) {
+                ESP_LOGI(TAG, "Modo BOCINA: suelto el amplificador");
+                SoltarAmplificador();
+                tomar_en_ticks_ = 0;
+                app.Schedule([this]() { GetDisplay()->ShowNotification("Modo bocina", 3000); });
+            } else {
+                ESP_LOGI(TAG, "Modo ASISTENTE: tomo el amplificador en 300 ms");
+                tomar_en_ticks_ = 3;
+            }
+        }
+
+        if (modo_bocina_) {
+            // Mantener los pines liberados (el driver de audio podria reconfigurarlos)
+            SoltarAmplificador();
+            // Cerrar la conversacion si estaba hablando o escuchando
+            ticks_desde_cierre_++;
+            auto estado = app.GetDeviceState();
+            if ((estado == kDeviceStateListening || estado == kDeviceStateSpeaking) && ticks_desde_cierre_ > 10) {
+                ticks_desde_cierre_ = 0;
+                app.ToggleChatState();
+            }
+            return;
+        }
+
+        // ----- Modo asistente -----
+        if (tomar_en_ticks_ > 0) {
+            if (--tomar_en_ticks_ == 0) {
+                TomarAmplificador();
+                escuchar_pendiente_ = true;
+                ticks_en_idle_ = 0;
+                app.Schedule([this]() { GetDisplay()->ShowNotification("Modo asistente", 2000); });
+            }
+            return;
+        }
+
+        // Escucha automatica: al estar listo por primera vez y al volver de modo bocina
+        auto estado = app.GetDeviceState();
+        if (estado == kDeviceStateIdle) {
+            ticks_en_idle_++;
+            // Intenta a los 1.5 s en reposo y reintenta cada 3 s si no arranco
+            if (escuchar_pendiente_ && ticks_en_idle_ % 30 == 15) {
+                ESP_LOGI(TAG, "Escucha automatica");
+                app.ToggleChatState();
+            }
+        } else {
+            if (estado == kDeviceStateConnecting || estado == kDeviceStateListening ||
+                estado == kDeviceStateSpeaking) {
+                escuchar_pendiente_ = false;
+            }
+            ticks_en_idle_ = 0;
+        }
+    }
+
+    void InitializeModoBocina() {
+        gpio_config_t modo_conf = {
+            .pin_bit_mask = 1ULL << MODO_GPIO,
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE
+        };
+        gpio_config(&modo_conf);
+
+        vol_mas_button_.OnPressDown([this]() {
+            if (!modo_bocina_) CambiarVolumen(10);
+        });
+        vol_menos_button_.OnPressDown([this]() {
+            if (!modo_bocina_) CambiarVolumen(-10);
+        });
+        escuchar_button_.OnPressDown([this]() {
+            if (modo_bocina_) return;
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateIdle) {
+                app.ToggleChatState();
+            }
+        });
+
+        esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) {
+                static_cast<CompactWifiBoard*>(arg)->RevisarModo();
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "modo_bocina",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &modo_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(modo_timer_, 100 * 1000));
+    }
 
     void InitializeDisplayI2c() {
         i2c_master_bus_config_t bus_config = {
@@ -134,11 +282,13 @@ private:
     }
 
 public:
-    CompactWifiBoard() : WifiBoard(), boot_button_(BOOT_BUTTON_GPIO), touch_button_(TOUCH_BUTTON_GPIO), asr_button_(ASR_BUTTON_GPIO)
+    CompactWifiBoard() : WifiBoard(), boot_button_(BOOT_BUTTON_GPIO), touch_button_(TOUCH_BUTTON_GPIO), asr_button_(ASR_BUTTON_GPIO),
+        vol_mas_button_(VOL_MAS_GPIO), vol_menos_button_(VOL_MENOS_GPIO), escuchar_button_(ESCUCHAR_GPIO)
     {
         InitializeDisplayI2c();
         InitializeSsd1306Display();
         InitializeButtons();
+        InitializeModoBocina();
         InitializeTools();
     }
 
